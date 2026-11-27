@@ -77,7 +77,7 @@ export async function preflightCreate(credential, sessionId, args, callerSignal)
     const metadata = [
       `document_id: ${documentId}`,
       versionNo == null ? '' : `version_no: ${versionNo}`,
-      versionNo == null && versionId !== '' ? `version: ${versionId}` : '',
+      versionId !== '' ? `version: ${versionId}` : '',
       updatedAt === '' ? '' : `updated_at: ${updatedAt}`,
     ].filter(Boolean).join(', ')
     throw new Error(

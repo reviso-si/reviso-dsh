@@ -20,6 +20,10 @@ The Reviso server, CLI, and cross-agent MCP integration live in their own
 repositories. This package is only the DSH host adapter.
 
 When publishing slides, the host recognizes an HTML deck and uploads its embedded images.
+If an upload is interrupted, retry with the same title and content in the same DSH session
+on the same host. The plugin keeps the operation ID in Reviso’s local state directory
+until the publish completes. To finish a draft created before retry tracking was available,
+update its document ID using the version you read.
 
 ## Requirements
 

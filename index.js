@@ -3,6 +3,7 @@ import { createOAuthBridge } from './host/oauth.js'
 import { readCredential } from './host/credentials.js'
 import { draftDeckContent, findEmbeddedImages } from './host/deck-assets.js'
 import { isHtmlFormat, resolveDeckFormat } from './host/deck-format.js'
+import { reserveDeck, finishDeck } from './host/pending-deck.js'
 import { assertPublishBodySize, latestDocument, postDocument, postUpdate,
   preflightCreate, uploadEmbeddedImages } from './host/publish-http.js'
 import { markPublished } from './host/generation.js'
@@ -188,6 +189,7 @@ async function updateDocument({ ctx, credential, signal }, args, documentId, bas
 
 async function createDocument(client, args, sessionId, images, id) {
   const { ctx, credential, signal } = client
+  const preflight = () => preflightCreate(credential, sessionId, args, signal)
   const body = {
     title: args.title, source_format: args.source_format || 'markdown',
     description: args.description || 'Published from DeepSeek Harness',
@@ -198,10 +200,24 @@ async function createDocument(client, args, sessionId, images, id) {
   if (args.deck_contract_version !== undefined) body.deck_contract_version = args.deck_contract_version
   if (args.parent_id) body.parent_id = args.parent_id
   assertPublishBodySize(body)
-  await preflightCreate(credential, sessionId, args, signal)
-  let created = await postDocument(ctx, credential, body, signal, body.operation_id)
+  let pending
+  if (images.length && !args.allow_duplicate) {
+    pending = await reserveDeck(credential, sessionId, args, id, preflight)
+    body.operation_id = pending.operationId
+  } else {
+    await preflight()
+  }
+  let created
+  try {
+    created = await postDocument(ctx, credential, body, signal, body.operation_id)
+  } catch (error) {
+    if (pending && [400, 413, 422].includes(error.status)) await finishDeck(pending)
+    throw error
+  }
   if (images.length) created = await finishUpload(client, args.content, images, created, body)
-  return publishResult(credential, created, false)
+  const result = publishResult(credential, created, false)
+  if (pending) await finishDeck(pending)
+  return result
 }
 
 async function finishUpload({ ctx, credential, signal }, source, images, created, draft) {
