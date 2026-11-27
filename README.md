@@ -19,6 +19,8 @@ DeepSeek Harness (DSH) integration.
 The Reviso server, CLI, and cross-agent MCP integration live in their own
 repositories. This package is only the DSH host adapter.
 
+When publishing slides, the host recognizes an HTML deck and uploads its embedded images.
+
 ## Requirements
 
 - DeepSeek Harness with plugin/profile support.

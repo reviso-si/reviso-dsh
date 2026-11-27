@@ -72,5 +72,8 @@
   "bugs": {
     "url": "https://github.com/reviso-si/reviso-dsh/issues"
   },
-  "homepage": "https://github.com/reviso-si/reviso-dsh#readme"
+  "homepage": "https://github.com/reviso-si/reviso-dsh#readme",
+  "dependencies": {
+    "parse5": "^7.3.0"
+  }
 }
