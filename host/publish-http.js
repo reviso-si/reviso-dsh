@@ -1,51 +1,53 @@
 import { readCredential } from './credentials.js'
 import { rewriteEmbeddedImages, uploadOperationId } from './deck-assets.js'
-import { errorFromResponse, messageOf } from './errors.js'
+import { errorFromResponse, messageOf, RevisoApiError } from './errors.js'
 
 const REQUEST_TIMEOUT_MS = 30_000
+const DECK_REQUEST_TIMEOUT_MS = 200_000
 const DEFAULT_MAX_PUBLISH_JSON_BYTES = 37_748_736
 
-export async function uploadEmbeddedImages(ctx, documentId, content, images, credential, baseOperationId, callerSignal) {
-  const uploads = []
-  let current = credential
-  for (let index = 0; index < images.length; index += 1) {
-    const image = images[index]
-    const body = {
-      content_type: image.mime,
-      data_base64: image.encoded,
-      file_name: `image-${index + 1}.${image.mime.split('/')[1].replace('jpeg', 'jpg')}`,
-      operation_id: uploadOperationId(baseOperationId, index, image),
-    }
-    const path = `/api/documents/${encodeURIComponent(documentId)}/assets`
-    let result = await requestAttempt(current, 'POST', path, body, callerSignal, body.operation_id)
-    if (result.status === 401 && current.refreshToken !== '') {
-      current = await readCredential(ctx, { forceRefresh: true })
-      result = await requestAttempt(current, 'POST', path, body, callerSignal, body.operation_id)
-    }
-    if (result.status < 200 || result.status >= 300) {
-      throw errorFromResponse(result.status, result.text)
-    }
-    let payload
-    try {
-      payload = JSON.parse(result.text)
-    } catch {
-      throw new Error('Reviso image upload returned invalid JSON')
-    }
-    const url = String(payload?.url || '')
-    if (url === '') throw new Error('Reviso image upload returned no asset URL')
-    uploads.push(url)
+export async function preflightImages(client, args, scope) {
+  const body = { content: args.content, source_format: 'html', document_kind: 'html_deck',
+    deck_contract_version: args.deck_contract_version ?? 'html-deck/1', image_mode: 'upload', ...scope }
+  assertPublishBodySize(body)
+  const result = await postJson(client, '/api/decks/validate', body, '', DECK_REQUEST_TIMEOUT_MS)
+  if (result.status !== 'pass') {
+    const diagnostics = result.diagnostics || []
+    const issues = diagnostics.filter(item => !item.severity || item.severity === 'error')
+    const messages = issues.map(item => [item.code, item.slide_id, item.message, item.fix_hint].filter(Boolean).join(' '))
+    throw new RevisoApiError(422, messages.join('\n') || 'Deck validation failed', { details: { diagnostics } })
   }
-  return rewriteEmbeddedImages(content, uploads)
+  return result.usage?.reusable_assets || {}
 }
 
-export async function postDocument(ctx, credential, body, callerSignal, operationId) {
-  let current = credential
-  let result = await publishAttempt(current, body, callerSignal, '/api/documents', operationId)
-  if (result.status === 401 && current.refreshToken !== '') {
-    current = await readCredential(ctx, { forceRefresh: true })
-    result = await publishAttempt(current, body, callerSignal, '/api/documents', operationId)
+export async function uploadEmbeddedImages(client, documentId, content, images, operationId, reusable = {}) {
+  const uploads = []
+  const known = reusable && new Map(Object.entries(reusable).filter(([, url]) =>
+    typeof url === 'string' && /\/ast_[0-9a-f]{12}$/u.test(url) && sameDocumentAsset(url, documentId)))
+  const path = `/api/documents/${encodeURIComponent(documentId)}/assets`
+  for (const [index, image] of images.entries()) {
+    let url = known?.get(image.digest)
+    if (!sameDocumentAsset(url, documentId)) {
+      const body = { content_type: image.mime, data_base64: image.encoded,
+        file_name: `image-${index + 1}.${image.mime.split('/')[1].replace('jpeg', 'jpg')}`,
+        operation_id: uploadOperationId(operationId, index, image) }
+      const result = await postJson(client, path, body, body.operation_id)
+      url = result.url
+      if (!sameDocumentAsset(url, documentId)) throw new Error('Image upload returned an invalid URL for this document')
+      known?.set(image.digest, url)
+    }
+    uploads.push(url)
   }
-  return parseSuccessfulPublish(result)
+  return rewriteEmbeddedImages(content, uploads, images)
+}
+
+function sameDocumentAsset(url, documentId) {
+  const match = typeof url === 'string' && /^\/api\/documents\/([a-z0-9_]+)\/assets\/ast_[0-9a-f]+$/u.exec(url)
+  return match && match[1].replace(/^doc_/u, '') === documentId.replace(/^doc_/u, '')
+}
+
+export function postDocument(client, body) {
+  return postJson(client, '/api/documents', body, body.operation_id, DECK_REQUEST_TIMEOUT_MS)
 }
 
 export async function preflightCreate(credential, sessionId, args, callerSignal) {
@@ -107,19 +109,23 @@ export async function latestDocument(credential, documentId, callerSignal) {
   return payload
 }
 
-export async function postUpdate(ctx, credential, documentId, body, callerSignal, operationId) {
-  let current = credential
+export function postUpdate(client, documentId, body) {
   const path = `/api/documents/${encodeURIComponent(documentId)}/agent-update`
-  let result = await publishAttempt(current, body, callerSignal, path, operationId)
-  if (result.status === 401 && current.refreshToken !== '') {
-    current = await readCredential(ctx, { forceRefresh: true })
-    result = await publishAttempt(current, body, callerSignal, path, operationId)
-  }
-  return parseSuccessfulPublish(result)
+  return postJson(client, path, body, body.operation_id, DECK_REQUEST_TIMEOUT_MS)
 }
 
-async function publishAttempt(credential, body, callerSignal, path = '/api/documents', operationId = '') {
-  return requestAttempt(credential, 'POST', path, body, callerSignal, operationId)
+async function postJson(client, path, body, operation, timeout) {
+  let result = await requestAttempt(client.credential, 'POST', path, body, client.signal, operation, timeout)
+  if (result.status === 401 && client.credential.refreshToken !== '') {
+    const fresh = await readCredential(client.ctx, { forceRefresh: true })
+    if (fresh.server !== client.credential.server || fresh.workspaceId !== client.credential.workspaceId
+        || (client.credential.connectionId && fresh.connectionId !== client.credential.connectionId)) {
+      throw new Error('The active Reviso connection changed during the operation')
+    }
+    client.credential = fresh
+    result = await requestAttempt(fresh, 'POST', path, body, client.signal, operation, timeout)
+  }
+  return parseSuccessfulPublish(result)
 }
 
 function parseSuccessfulPublish(result) {
@@ -158,7 +164,7 @@ export function assertPublishBodySize(body, limitBytes = publishBodyLimit()) {
   const sizeBytes = Buffer.byteLength(JSON.stringify(body), 'utf8')
   if (sizeBytes > limitBytes) {
     throw new Error(
-      `payload ${mb(sizeBytes)}MB exceeds publish limit ${mb(limitBytes)}MB`
+      `payload ${sizeBytes} bytes (${mb(sizeBytes)}MB) exceeds publish limit ${limitBytes} bytes (${mb(limitBytes)}MB)`
       + ' - reduce embedded images (reference uploaded assets instead of base64 data URIs) or split the content',
     )
   }
@@ -169,9 +175,9 @@ function mb(bytes) {
   return (bytes / (1024 * 1024)).toFixed(1)
 }
 
-async function requestAttempt(credential, method, path, body, callerSignal, operationId = '') {
+async function requestAttempt(credential, method, path, body, callerSignal, operationId = '', timeout = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), timeout)
   const signal = callerSignal === undefined
     ? controller.signal
     : AbortSignal.any([callerSignal, controller.signal])

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../index.js'
+import { findEmbeddedImages, rewriteEmbeddedImages } from '../host/deck-assets.js'
 
 const root = '<DIV data-contract-version="html-deck/1" CLASS = "custom hr-deck" data-aspect-ratio="16:9">'
 const content = '<!doctype html><html><head><title>Review</title></head><body>' + root
@@ -40,6 +42,7 @@ function uploadServer(t, failure) {
   const creates = []
   let failOnce = true
   t.mock.method(globalThis, 'fetch', async (url, request) => {
+    if (url.endsWith('/api/decks/validate')) return response({ status: 'pass' })
     if (request.method === 'GET') return response({ documents: Array.from(docs.values()) })
     const body = JSON.parse(request.body)
     const id = body.operation_id
@@ -119,6 +122,7 @@ test('keeps the original base when someone edits the unfinished draft', async t 
   const bases = []
   let first = true
   t.mock.method(globalThis, 'fetch', async (url, req) => {
+    if (url.endsWith('/api/decks/validate')) return response({ status: 'pass' })
     if (req.method === 'GET') return response({ documents: [] })
     if (url.endsWith('/api/documents')) return response({ document_id: 'doc_draft', version_id: 'v1' })
     if (url.endsWith('/assets')) return response({ url: '/api/documents/doc_draft/assets/ast_1' })
@@ -156,6 +160,7 @@ test('concurrent retries share a draft even across a delayed title check', async
   const operations = new Set()
   let firstLookup = true
   t.mock.method(globalThis, 'fetch', async (url, req) => {
+    if (url.endsWith('/api/decks/validate')) return response({ status: 'pass' })
     if (req.method === 'GET') {
       if (firstLookup) {
         firstLookup = false
@@ -197,4 +202,71 @@ test('infers HTML and its contract from a wrapped deck without format flags', as
     assert.equal(sent.deck_contract_version, 'html-deck/1')
     assert.equal(sent.content, content)
   }
+})
+
+test('preflights the original deck, uploads a repeated source once and reuses it on revision', async t => {
+  await isolatedJournal(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const documentId = 'doc_abcdef012345'
+  const assetUrl = `/api/documents/${documentId}/assets/ast_abcdef012345`
+  const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const digest = createHash('sha256').update(Buffer.from(pixel, 'base64')).digest('hex')
+  const src = `  data&#58;image/png;base64,${pixel}  `
+  const tag = `<img alt="chart > price" data-src="keep" width=7 height=3 src='${src}'>`
+  const original = root + '<section class="hr-slide" data-slide-id="s01">' + tag.repeat(51) + '</section></DIV>'
+  const finalBodies = []
+  let uploaded = 0
+  t.mock.method(globalThis, 'fetch', async (url, req) => {
+    if (req.method === 'GET') return response({ documents: [] })
+    const body = JSON.parse(req.body)
+    if (url.endsWith('/assets')) {
+      uploaded++
+      assert.equal(body.data_base64, pixel)
+      return response({ url: assetUrl })
+    }
+    t.mock.timers.tick(31_000)
+    assert.equal(req.signal.aborted, false, 'deck rendering may take longer than 30 seconds')
+    if (url.endsWith('/api/decks/validate')) {
+      assert.equal(body.content, original)
+      assert.ok(body.document_id === documentId || body.workspace_id === 'wsp_test')
+      if (!body.document_id) assert.equal(body.parent_id, 'fld_test')
+      return response({ status: 'pass', usage: { reusable_assets: body.document_id ? { [digest]: assetUrl } : {} } })
+    }
+    if (url.endsWith('/api/documents')) {
+      assert.equal(body.parent_id, 'fld_test')
+      return response({ document_id: documentId, version_id: 'draft' })
+    }
+    finalBodies.push(body)
+    return response({ version_id: 'published' })
+  })
+  const first = await tool().execute({ title: 'Charts', content: original, parent_id: 'fld_test' }, exec('initial'))
+  const revision = await tool().execute({ document_id: documentId, base_version_id: first.version_id,
+    source_format: 'html', content: original }, exec('revise'))
+  assert.equal(first.review_url, revision.review_url)
+  assert.equal(uploaded, 1)
+  assert.deepEqual(finalBodies.map(body => body.base_version_id), ['draft', 'published'])
+  assert.ok(finalBodies.every(body => body.content === original.replaceAll(src, assetUrl)))
+})
+
+test('a failed source preflight gives the slide diagnostic and makes no draft', async t => {
+  await isolatedJournal(t)
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, req) => {
+    if (req.method === 'GET') return response({ documents: [] })
+    requests.push(new URL(url).pathname)
+    return response({ status: 'fail', diagnostics: [
+      { code: 'image_upload_invalid', message: 'invalid image data', slide_id: 's02', fix_hint: 'Replace the PNG.' }] })
+  })
+  await assert.rejects(tool().execute(deck, exec('bad')), /image_upload_invalid s02 invalid image data Replace the PNG/)
+  assert.deepEqual(requests, ['/api/decks/validate'])
+})
+
+test('only parsed source values are decoded, with the same base64 padding rules as uploads', () => {
+  const uri = 'data:image/png;base64,AB=='
+  const markup = `<!-- <img src='${uri}'> --><textarea><img src='${uri}'></textarea><img data-src='${uri}' SRC='${uri}'>`
+  const images = findEmbeddedImages(markup)
+  assert.equal(images.length, 1)
+  const url = '/api/documents/doc_0123456789ab/assets/ast_0123456789ab'
+  assert.equal(rewriteEmbeddedImages(markup, [url], images), markup.replace(`SRC='${uri}'`, `SRC='${url}'`))
+  assert.throws(() => findEmbeddedImages('<img src="data:image/png;base64,AB">'), /not valid base64/)
 })

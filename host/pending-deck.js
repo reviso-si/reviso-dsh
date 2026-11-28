@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -35,7 +35,7 @@ async function claim(path, id) {
   await mkdir(parent, { recursive: true, mode: 0o700 })
   const temp = await mkdtemp(join(parent, '.reserve-'))
   try {
-    await writeFile(join(temp, id), '', { mode: 0o600 })
+    await writeFile(join(temp, id), 'unique-uploads', { mode: 0o600 })
     for (;;) {
       try {
         await rename(temp, path)
@@ -65,6 +65,12 @@ export async function reserveDeck(credential, sessionId, args, id, preflight) {
   const entry = await claim(path, id)
   const operationId = entry.split('.')[0]
   const ready = operationId + '.ready'
+  let legacy = false
+  try {
+    legacy = (await readFile(join(path, entry), 'utf8')) === ''
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
   if (entry !== ready) {
     try {
       await preflight()
@@ -82,7 +88,7 @@ export async function reserveDeck(credential, sessionId, args, id, preflight) {
       if (error.code !== 'ENOENT') throw error
     }
   }
-  return { path, operationId }
+  return { path, operationId, legacy }
 }
 
 export function finishDeck({ path, operationId }) {

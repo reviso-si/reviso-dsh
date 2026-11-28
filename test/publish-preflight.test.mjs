@@ -23,7 +23,7 @@ test('guard rejects a payload over the limit with sizes and one suggestion', () 
     error => {
       assert.equal(
         error.message,
-        'payload 37.0MB exceeds publish limit 36.0MB'
+        `payload ${Buffer.byteLength(JSON.stringify(body))} bytes (37.0MB) exceeds publish limit ${36 * MIB} bytes (36.0MB)`
         + ' - reduce embedded images (reference uploaded assets instead of base64 data URIs) or split the content',
       )
       return true

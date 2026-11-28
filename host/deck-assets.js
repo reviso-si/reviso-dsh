@@ -1,59 +1,57 @@
 import { createHash } from 'node:crypto'
+import { parse } from 'parse5'
 
-const IMG_TAG = /<img\b[^>]*>/gis
-const SRC_ATTR = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
-const DATA_URI = /^data:(image\/(?:png|jpeg|gif|webp));base64,([^\s"']*)$/i
+const SRC_VALUE = /^src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/diu
+const DATA_URI = /^data:(image\/(?:png|jpeg|gif|webp));base64,(.*)$/is
 const ASSET_URL = /^\/api\/documents\/[^/\s]+\/assets\/[^/\s]+$/u
 const MAX_DECODED = 5 * 1024 * 1024
 
 function decodedBytes(encoded) {
-  try {
-    const data = Buffer.from(encoded, 'base64')
-    const normalized = data.toString('base64').replace(/=+$/, '')
-    return normalized === encoded.replace(/=+$/, '') ? data : null
-  } catch {
-    return null
-  }
+  const match = /^([A-Za-z0-9+/]*)(=*)$/u.exec(encoded)
+  if (!match || match[0].length !== encoded.length || (!match[1] && match[2])) return null
+  const remainder = match[1].length % 4
+  if (remainder === 1 || (remainder && match[2].length !== 4 - remainder)) return null
+  return Buffer.from(encoded, 'base64')
 }
 
 export function findEmbeddedImages(content) {
   if (typeof content !== 'string') throw new TypeError('deck content must be a string')
-  const found = []
-  for (const tag of content.matchAll(IMG_TAG)) {
-    const tagText = String(tag[0])
-    const src = SRC_ATTR.exec(tagText)
-    if (!src) continue
-    const value = String(src[1] ?? src[2] ?? src[3] ?? '')
-    const match = DATA_URI.exec(value)
-    if (!match) continue
-    const mime = String(match[1]).toLowerCase()
-    const encoded = String(match[2])
-    const data = decodedBytes(encoded)
-    if (!data) throw new Error(`embedded ${mime} is not valid base64`)
-    if (data.length === 0) throw new Error(`embedded ${mime} is empty`)
-    if (data.length > MAX_DECODED) {
-      throw new Error(
-        `embedded ${mime} is ${data.length} bytes; maximum upload image size is ${MAX_DECODED} bytes`,
-      )
+  const doc = parse(content, { sourceCodeLocationInfo: true })
+  const nodes = [doc]
+  const images = []
+  while (nodes.length) {
+    const node = nodes.pop()
+    if (node.tagName === 'img') {
+      const image = embeddedSource(content, node)
+      if (image) images.push(image)
     }
-    const tagStart = tag.index ?? 0
-    const srcOffset = tagText.indexOf(src[0])
-    const quotedOffset = src[0].indexOf(value)
-    const start = tagStart + srcOffset + quotedOffset
-    found.push({
-      mime,
-      encoded,
-      decoded: data,
-      start,
-      end: start + value.length,
-      rawUri: value,
-    })
+    const children = (node.content ?? node).childNodes || []
+    for (let i = children.length - 1; i >= 0; i--) nodes.push(children[i])
   }
-  return found
+  return images.sort((a, b) => a.start - b.start)
 }
 
-export function rewriteEmbeddedImages(content, uploads) {
-  const images = findEmbeddedImages(content)
+function embeddedSource(content, node) {
+  const value = node.attrs.find(attr => attr.name === 'src')?.value.trim()
+  const match = value && DATA_URI.exec(value)
+  if (!match) return
+  const mime = match[1].toLowerCase()
+  const encoded = match[2]
+  const data = decodedBytes(encoded)
+  if (!data) throw new Error(`embedded ${mime} is not valid base64`)
+  if (data.length === 0) throw new Error(`embedded ${mime} is empty`)
+  if (data.length > MAX_DECODED) {
+    throw new Error(`embedded ${mime} is ${data.length} bytes; maximum upload image size is ${MAX_DECODED} bytes`)
+  }
+  const { startOffset, endOffset } = node.sourceCodeLocation.attrs.src
+  const span = SRC_VALUE.exec(content.slice(startOffset, endOffset))?.indices.slice(1).find(Boolean)
+  if (!span) throw new Error('could not locate the embedded image source')
+  const [start, end] = span.map(pos => startOffset + pos)
+  const digest = createHash('sha256').update(data).digest('hex')
+  return { mime, encoded, digest, start, end, rawUri: content.slice(start, end) }
+}
+
+export function rewriteEmbeddedImages(content, uploads, images = findEmbeddedImages(content)) {
   if (images.length !== uploads.length) {
     throw new Error('upload count does not match embedded image count')
   }
@@ -79,8 +77,7 @@ export function rewriteEmbeddedImages(content, uploads) {
 }
 
 export function uploadOperationId(baseOperationId, index, image) {
-  const digest = createHash('sha256').update(image.decoded).digest('hex').slice(0, 24)
-  return `${baseOperationId}-asset-${index}-${digest}`.slice(0, 199)
+  return `${baseOperationId}-asset-${index}-${image.digest.slice(0, 24)}`.slice(0, 120)
 }
 
 export function draftDeckContent(title) {
