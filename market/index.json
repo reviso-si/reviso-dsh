@@ -70,6 +70,18 @@
       },
       "versions": [
         {
+          "version": "0.1.2",
+          "publishTimestamp": 1795882083,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/reviso-si/reviso-dsh",
+            "commit": "147e6968e216b95a9158e2f27d6bce4863b1c49f"
+          },
+          "engines": {
+            "dsh": ">=0.2.1-rc.2"
+          }
+        },
+        {
           "version": "0.1.1",
           "publishTimestamp": 1793585000,
           "source": {
