@@ -1,15 +1,20 @@
+import { savedUploads, saveUpload } from './pending-deck.js'
 import { readCredential } from './credentials.js'
-import { rewriteEmbeddedImages, uploadOperationId } from './deck-assets.js'
+import { compactValidation, rewriteEmbeddedImages, uploadOperationId } from './deck-assets.js'
 import { errorFromResponse, messageOf, RevisoApiError } from './errors.js'
 
 const REQUEST_TIMEOUT_MS = 30_000
 const DECK_REQUEST_TIMEOUT_MS = 200_000
 const DEFAULT_MAX_PUBLISH_JSON_BYTES = 37_748_736
+const MANIFEST_ALLOWANCE = 40 * 1024 * 1024 + 64 * 1024
 
-export async function preflightImages(client, args, scope) {
+export async function preflightImages(client, args, scope, images) {
   const body = { content: args.content, source_format: 'html', document_kind: 'html_deck',
     deck_contract_version: args.deck_contract_version ?? 'html-deck/1', image_mode: 'upload', ...scope }
-  assertPublishBodySize(body)
+  if (images.some(image => image.css) || Buffer.byteLength(JSON.stringify(body)) > publishBodyLimit()) {
+    Object.assign(body, compactValidation(args.content, images))
+  }
+  assertPublishBodySize(body, publishBodyLimit() + (body.embedded_assets ? MANIFEST_ALLOWANCE : 0))
   const result = await postJson(client, '/api/decks/validate', body, '', DECK_REQUEST_TIMEOUT_MS)
   if (result.status !== 'pass') {
     const diagnostics = result.diagnostics || []
@@ -20,13 +25,15 @@ export async function preflightImages(client, args, scope) {
   return result.usage?.reusable_assets || {}
 }
 
-export async function uploadEmbeddedImages(client, documentId, content, images, operationId, reusable = {}) {
+export async function uploadEmbeddedImages(client, documentId, content, images, operationId, reusable = {}, pending) {
   const uploads = []
   const known = reusable && new Map(Object.entries(reusable).filter(([, url]) =>
     typeof url === 'string' && /\/ast_[0-9a-f]{12}$/u.test(url) && sameDocumentAsset(url, documentId)))
+  const saved = pending ? await savedUploads(pending) : {}
   const path = `/api/documents/${encodeURIComponent(documentId)}/assets`
   for (const [index, image] of images.entries()) {
-    let url = known?.get(image.digest)
+    const key = pending?.legacy ? index + '-' + image.digest : image.digest
+    let url = saved[key] || known?.get(image.digest)
     if (!sameDocumentAsset(url, documentId)) {
       const body = { content_type: image.mime, data_base64: image.encoded,
         file_name: `image-${index + 1}.${image.mime.split('/')[1].replace('jpeg', 'jpg')}`,
@@ -35,6 +42,10 @@ export async function uploadEmbeddedImages(client, documentId, content, images, 
       url = result.url
       if (!sameDocumentAsset(url, documentId)) throw new Error('Image upload returned an invalid URL for this document')
       known?.set(image.digest, url)
+    }
+    if (pending && saved[key] !== url) {
+      await saveUpload(pending, key, url)
+      saved[key] = url
     }
     uploads.push(url)
   }
@@ -185,6 +196,7 @@ async function requestAttempt(credential, method, path, body, callerSignal, oper
     Accept: 'application/json',
   }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (path === '/api/decks/validate' && body?.embedded_assets) headers['X-Reviso-Deck-Manifest'] = '1'
   if (operationId !== '') headers['Idempotency-Key'] = operationId
   headers.Authorization = `Bearer ${credential.token}`
   try {

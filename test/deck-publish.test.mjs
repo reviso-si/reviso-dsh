@@ -167,7 +167,7 @@ test('concurrent retries share a draft even across a delayed title check', async
         starts.resolve()
         await release.promise
       }
-      return response({ documents: [] })
+      return response({ documents: operations.size ? [{ document_id: 'doc_0', title: deck.title }] : [] })
     }
     if (url.endsWith('/api/documents')) {
       operations.add(JSON.parse(req.body).operation_id)

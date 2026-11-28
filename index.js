@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createOAuthBridge } from './host/oauth.js'
 import { readCredential } from './host/credentials.js'
 import { draftDeckContent, findEmbeddedImages } from './host/deck-assets.js'
@@ -141,14 +141,14 @@ async function publish(ctx, args, exec) {
   } else if (typeof args.title !== 'string' || !args.title.trim()) {
     throw new Error('title is required when creating a document')
   }
-  const id = publishOperationId(exec, args, sessionId)
   if (!documentId) args = resolveDeckFormat(args)
   const isNewDeck = !documentId && args.source_format === 'html' && args.document_kind === 'html_deck'
   const images = isNewDeck && args.upload_images !== false ? findEmbeddedImages(args.content) : []
+  const id = publishOperationId(exec, args, sessionId, images.length > 0 && args.allow_duplicate)
   const credential = await readCredential(ctx)
   const client = { ctx, credential, signal: exec?.signal }
   const result = documentId
-    ? await updateDocument(client, args, documentId, base, id)
+    ? await updateDocument(client, args, documentId, base, id, sessionId)
     : await createDocument(client, args, sessionId, images, id)
   markPublished(credential.server, credential.workspaceId)
   return result
@@ -165,9 +165,9 @@ function publishResult(credential, response, updated) {
   }
 }
 
-async function updateDocument(client, args, documentId, base, id) {
+async function updateDocument(client, args, documentId, base, id, sessionId) {
   const { credential, signal } = client
-  const mayUpload = args.upload_images !== false && /<img\b/i.test(args.content) && /data:|&/i.test(args.content)
+  const mayUpload = args.upload_images !== false && /<(?:img|style)\b/i.test(args.content) && /data:|&/i.test(args.content)
   const needsFormat = mayUpload && args.source_format === undefined
   const target = needsFormat || args.deck_contract_version !== undefined
     ? await latestDocument(credential, documentId, signal) : undefined
@@ -176,20 +176,31 @@ async function updateDocument(client, args, documentId, base, id) {
       + `document ${documentId} is ${String(target.document_kind || 'not a deck')}`)
   }
   const format = args.source_format ?? target?.source_format
-  const images = mayUpload && isHtmlFormat(format) ? findEmbeddedImages(args.content) : []
+  const mayHaveImages = mayUpload && isHtmlFormat(format)
+  const deck = mayHaveImages ? resolveDeckFormat({ ...args, source_format: format }) : args
+  const isDeck = deck.document_kind === 'html_deck' || target?.document_kind === 'html_deck'
+  const images = mayHaveImages
+    ? findEmbeddedImages(args.content).filter(image => isDeck || !image.css) : []
   let content = args.content
+  let pending
   if (images.length) {
-    const deck = resolveDeckFormat({ ...args, source_format: format })
-    const reusable = deck.document_kind === 'html_deck' || target?.document_kind === 'html_deck'
-      ? await preflightImages(client, deck, { document_id: documentId }) : {}
-    content = await uploadEmbeddedImages(client, documentId, content, images, id, reusable)
+    let reusable = {}
+    pending = await reserveDeck(credential, sessionId, args, id, async () => {
+      if (isDeck) {
+        reusable = await preflightImages(client, deck, { document_id: documentId }, images)
+      }
+    })
+    id = pending.operationId
+    content = await uploadEmbeddedImages(client, documentId, content, images, id, reusable, pending)
   }
   const body = { content, base_version_id: base,
     description: args.description || 'Published from DeepSeek Harness', operation_id: id }
   if (args.source_format !== undefined) body.source_format = args.source_format
   assertPublishBodySize(body)
   const result = await postUpdate(client, documentId, body)
-  return publishResult(credential, { ...result, document_id: result.document_id || documentId }, true)
+  const published = publishResult(credential, { ...result, document_id: result.document_id || documentId }, true)
+  if (pending) await finishDeck(pending)
+  return published
 }
 
 async function createDocument(client, args, sessionId, images, id) {
@@ -197,7 +208,7 @@ async function createDocument(client, args, sessionId, images, id) {
   const preflight = async () => {
     await preflightCreate(credential, sessionId, args, signal)
     if (images.length) await preflightImages(client, args, {
-      workspace_id: credential.workspaceId, ...(args.parent_id ? { parent_id: args.parent_id } : {}) })
+      workspace_id: credential.workspaceId, ...(args.parent_id ? { parent_id: args.parent_id } : {}) }, images)
   }
   const body = {
     title: args.title, source_format: args.source_format || 'markdown',
@@ -210,7 +221,7 @@ async function createDocument(client, args, sessionId, images, id) {
   if (args.parent_id) body.parent_id = args.parent_id
   assertPublishBodySize(body)
   let pending
-  if (images.length && !args.allow_duplicate) {
+  if (images.length) {
     pending = await reserveDeck(credential, sessionId, args, id, preflight)
     body.operation_id = pending.operationId
   } else {
@@ -223,16 +234,18 @@ async function createDocument(client, args, sessionId, images, id) {
     if (pending && [400, 413, 422].includes(error.status)) await finishDeck(pending)
     throw error
   }
-  if (images.length) created = await finishUpload(client, args.content, images, created, body, pending?.legacy)
+  if (images.length) created = await finishUpload(client, args.content, images, created, body, pending)
   const result = publishResult(credential, created, false)
   if (pending) await finishDeck(pending)
   return result
 }
 
-async function finishUpload(client, source, images, created, draft, legacy) {
+async function finishUpload(client, source, images, created, draft, pending) {
   const doc = created.document_id
   if (!doc || !created.version_id) throw new Error('Reviso draft create response had no document/version id')
-  const content = await uploadEmbeddedImages(client, doc, source, images, draft.operation_id, legacy ? null : {})
+  if (pending?.htmlOnly) images = findEmbeddedImages(source, { legacy: true })
+  const content = await uploadEmbeddedImages(client, doc, source, images, draft.operation_id,
+    pending?.legacy ? null : {}, pending)
   const body = { content, base_version_id: created.version_id, description: draft.description,
     source_format: draft.source_format, operation_id: draft.operation_id + '-final',
     document_kind: draft.document_kind, deck_contract_version: draft.deck_contract_version }
@@ -242,10 +255,10 @@ async function finishUpload(client, source, images, created, draft, legacy) {
     review_url: final.review_url || created.review_url, workspace_id: final.workspace_id || created.workspace_id }
 }
 
-function publishOperationId(exec, args, sessionId) {
+function publishOperationId(exec, args, sessionId, separateCopy) {
   const replay = typeof exec?.callId === 'string' && exec.callId !== ''
     ? exec.callId
-    : `${sessionId}:${args.document_id || ''}:${args.base_version_id || ''}:${args.title || ''}:${args.content || ''}`
+    : separateCopy ? randomUUID() : `${sessionId}:${args.document_id || ''}:${args.base_version_id || ''}:${args.title || ''}:${args.content || ''}`
   return `op_${createHash('sha256').update(replay).digest('hex').slice(0, 40)}`
 }
 
