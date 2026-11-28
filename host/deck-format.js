@@ -3,7 +3,8 @@ import { parse } from 'parse5'
 const ignored = new Set(['meta', 'link', 'base', 'title', 'template', 'script', 'style', 'pre', 'code', 'textarea'])
 
 function deckRoot(content, html) {
-  if (!content.includes('hr-deck') || (!html && !content.trimStart().startsWith('<'))) return
+  if (!html && !content.trimStart().startsWith('<')) return
+  if (!content.includes('hr-deck') && !content.includes('&')) return
   const document = parse(content)
   const body = document.childNodes.find(node => node.tagName === 'html')?.childNodes
     .find(node => node.tagName === 'body')

@@ -194,7 +194,7 @@ test('infers HTML and its contract from a wrapped deck without format flags', as
     sent = JSON.parse(req.body)
     return response({ document_id: 'doc_deck', version_id: 'v1' })
   })
-  const content = '<main>' + root + '<section class="hr-slide">Review</section></DIV></main>'
+  const content = '<main>' + root.replace('hr-deck', 'hr&#45;deck') + '<section class="hr-slide">Review</section></DIV></main>'
   for (const source_format of [undefined, ' HTML ', 'htm']) {
     await tool().execute({ title: 'Slides', content, source_format }, exec('deck'))
     assert.equal(sent.source_format, 'html')
