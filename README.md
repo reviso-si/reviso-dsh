@@ -45,7 +45,7 @@ Then install **Reviso** from Discover, or through the DSH plugin manager:
 # npm package:
 dsh plugin --profile web add dsh-reviso
 # pinned release tarball (no npm needed):
-dsh plugin --profile web add https://github.com/reviso-si/reviso-dsh/releases/download/v0.1.1/dsh-reviso-0.1.1.tgz
+dsh plugin --profile web add https://github.com/reviso-si/reviso-dsh/releases/download/v0.1.2/dsh-reviso-0.1.2.tgz
 # repository head:
 dsh plugin --profile web add github:reviso-si/reviso-dsh
 # local checkout, while developing:
