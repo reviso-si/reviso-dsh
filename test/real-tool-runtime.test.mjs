@@ -2,44 +2,57 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
 import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import http from 'node:http'
 import { test } from 'node:test'
 import { apply } from '../index.js'
 
-async function findDshBin() {
+const REQUIRED_MODULES = [
+  '@deepseek-ai/cordis',
+  '@deepseek-ai/dsh-system-prompt',
+  '@deepseek-ai/dsh-tools',
+  '@deepseek-ai/dsh-credentials-local',
+]
+
+async function findDshResolvers() {
   const candidates = [
     process.env.DSH_BIN,
     ...(process.env.PATH || '').split(delimiter).map(dir => join(dir, 'dsh')),
+    join(process.env.DSH_INSTALL_ROOT || join(homedir(), '.local', 'share', 'dsh'), 'package.json'),
   ]
+  const found = []
   for (const candidate of candidates) {
     if (candidate === undefined || !existsSync(candidate)) continue
     try {
       await access(candidate)
-      return candidate
+      found.push(candidate)
     } catch {}
   }
-  return ''
+  return found
 }
 
 async function loadDshModules() {
-  const dshBin = await findDshBin()
-  if (dshBin === '') return null
-  const requireFromDsh = createRequire(dshBin)
-  const [{ Context }, systemPrompt, tools, credentialsLocal] = await Promise.all([
-    import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/cordis')).href),
-    import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-system-prompt')).href),
-    import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-tools')).href),
-    import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-credentials-local')).href),
-  ])
-  return {
-    Context,
-    SystemPrompt: systemPrompt.default,
-    ToolRuntime: tools.default,
-    LocalCredentialProvider: credentialsLocal.LocalCredentialProvider,
+  for (const resolverPath of await findDshResolvers()) {
+    const requireFromDsh = createRequire(resolverPath)
+    let resolved
+    try {
+      resolved = REQUIRED_MODULES.map(spec => requireFromDsh.resolve(spec))
+    } catch {
+      continue
+    }
+    const [{ Context }, systemPrompt, tools, credentialsLocal] = await Promise.all(
+      resolved.map(path => import(pathToFileURL(path).href)),
+    )
+    return {
+      Context,
+      SystemPrompt: systemPrompt.default,
+      ToolRuntime: tools.default,
+      LocalCredentialProvider: credentialsLocal.LocalCredentialProvider,
+    }
   }
+  return null
 }
 
 test('executes through the real ToolRuntime and credentials provider', async t => {

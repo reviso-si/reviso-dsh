@@ -65,13 +65,16 @@ dsh web
 ```
 
 Open **Reviso** from the sidebar and connect the account through the OAuth
-button. The production embed origin can be pinned in the DSH profile:
+button. The bundled `cordis.patch.yml` pins the production Reviso embed origin
+(`https://reviso-api.fly.dev`) out of the box. For a self-hosted Reviso
+deployment, override `embedOrigin` in your DSH profile (or set
+`REVISO_DSH_EMBED_ORIGIN`):
 
 ```yaml
 - id: reviso-dsh
   name: dsh-reviso
   config:
-    embedOrigin: https://reviso-api.fly.dev
+    embedOrigin: https://your-reviso-embed.example.com
 ```
 
 When `embedOrigin` is omitted, the adapter accepts only the authenticated
